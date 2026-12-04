@@ -1,169 +1,184 @@
-# PyHunter
+# 🐍 PyHunter
 
-Outil en ligne de commande qui analyse le trafic réseau (PCAP) et les journaux
-d'authentification (Linux `auth.log`, Windows Security EVTX) d'une machine
-compromise en laboratoire, **sans SIEM**, pour détecter l'attaque, la qualifier
-(MITRE ATT&CK, Cyber Kill Chain) et la documenter.
+> Chasse aux menaces hors SIEM : on lui donne une capture réseau et des journaux
+> d'authentification, il reconstitue l'attaque et rend un rapport prêt à lire.
 
-Module CyberOps — TEK-UP, ING-5-SSIR-S9-P3, 2026-2027 — Projet 2.
+![Python](https://img.shields.io/badge/python-3.11%2B-blue)
+![Tests](https://img.shields.io/badge/tests-75%20passed-brightgreen)
+![MITRE ATT&CK](https://img.shields.io/badge/MITRE-ATT%26CK-red)
+![Données](https://img.shields.io/badge/données-100%25%20synthétiques-lightgrey)
 
-## Pipeline
+---
 
-```
-Ingestion            Normalisation       Détection             Corrélation             Enrichissement        Rapport
-PCAP (scapy)    ┐                        Règles YAML           succès après brute      VirusTotal v3         HTML + JSON
-auth.log        ├──▶ Event (schéma  ──▶  fenêtre glissante ──▶ force, ports ouverts, ──▶ cache SQLite    ──▶  ATT&CK, Kill Chain,
-EVTX / XML      ┘    commun, UTC)        par groupe            même source              mode hors ligne       preuves, SHA-256
-```
+## Ce que PyHunter trouve en 1 commande
 
-| Étape | Module | Rôle |
-|---|---|---|
-| Ingestion | `pyhunter/ingest/` | `pcap.py` (SYN, SYN-ACK, requêtes DNS), `authlog.py` (syslog et RFC 3339), `evtx.py` (4624/4625, `.evtx` ou export XML `wevtutil`) |
-| Normalisation | `pyhunter/models.py` | `Event` : `ts, source, kind, src_ip, dst_ip, ports, user, service, query, base_domain, raw` |
-| Détection | `pyhunter/detection/` | chargement et validation des règles, moteur à fenêtre glissante, métriques |
-| Corrélation | `detection/correlation.py` | compromission après brute force, ports ouverts du scan, campagnes par IP source |
-| Enrichissement | `pyhunter/enrich/` | client VirusTotal (limitation de débit, reprises), cache SQLite avec durée de vie, mode hors ligne |
-| Rapport | `pyhunter/report/` | `rapport.json` (source de vérité) et `rapport.html` (autonome, imprimable) |
+Sur le scénario de laboratoire fourni (`samples/`), une seule analyse remonte
+toute la chaîne d'attaque, de la reconnaissance au mouvement latéral :
 
-## Installation
+| # | Ce qui s'est passé | Indice | Sévérité |
+|---|---|---|---|
+| ALR-001 | L'attaquant `192.168.56.10` scanne les ports de `srv-web` | PCAP, SYN | 🟡 moyenne |
+| ALR-002 | Brute force SSH, **suivi d'une connexion réussie** (`webadmin`) | auth.log | 🔴 critique, compromission |
+| ALR-003 | `srv-web` exfiltre des données par tunnel DNS vers `exfil-lab.test` | PCAP, DNS TXT | 🟠 haute |
+| ALR-004 | `srv-web` tente un brute force RDP vers un poste RH | EVTX 4625 | 🟠 haute |
 
-```bash
-python -m venv .venv
-source .venv/bin/activate          # Windows : .venv\Scripts\activate
-pip install -r requirements.txt
-pip install -e .                   # crée la commande « pyhunter »
-```
+Au total, 1 508 événements normalisés, 4 alertes, 1 compromission et 3 IOC.
+Le rapport complet est dans [`exemple_rapport/`](exemple_rapport/).
 
-Python 3.11 ou plus récent.
+L'intérêt est le **pivot** : `srv-web` passe de victime (ALR-002) à source de
+l'attaque (ALR-003, ALR-004). Le déroulé minute par minute est détaillé dans
+[`samples/SCENARIO.md`](samples/SCENARIO.md).
 
-## Utilisation
+---
+
+## Démarrage rapide
 
 ```bash
-# 1. Jeu de données synthétique (scénario complet, reproductible)
+git clone https://github.com/shaaiimaaa/pyhunter.git
+cd pyhunter
+python -m venv .venv && source .venv/bin/activate   # Windows : .venv\Scripts\activate
+pip install -r requirements.txt && pip install -e .
+
+pyhunter analyze \
+  --pcap samples/lab.pcap \
+  --authlog samples/auth.log \
+  --evtx samples/security.xml \
+  --year 2026 --offline -o rapport/
+```
+
+Ouvrez ensuite `rapport/rapport.html` dans un navigateur. `rapport/rapport.json`
+contient les mêmes données pour un traitement automatique.
+
+Pour régénérer le jeu de données (même graine, mêmes fichiers) :
+
+```bash
 python scripts/generate_lab_data.py --out samples --seed 42
-
-# 2. Analyse
-pyhunter analyze --pcap samples/lab.pcap --authlog samples/auth.log \
-                 --evtx samples/security.xml --year 2026 --offline -o rapport/
-
-# Règles
-pyhunter rules list
-pyhunter rules validate -r rules/
-
-# Cache d'enrichissement
-pyhunter cache stats
-pyhunter cache clear
 ```
 
-Options de `analyze` :
+---
 
-| Option | Effet |
-|---|---|
-| `--pcap`, `--authlog`, `--evtx` | entrées, chacune répétable ; `--evtx` accepte `.evtx` ou un export `.xml` |
-| `-r / --rules` | fichier ou dossier de règles (défaut : `rules/`) |
-| `-o / --out` | dossier de sortie (`rapport.json` + `rapport.html`) |
-| `--offline` | enrichissement uniquement depuis le cache local (démonstration sans réseau) |
-| `--no-enrich` | aucun enrichissement |
-| `--year`, `--tz` | année et fuseau des lignes syslog classiques, qui n'en contiennent pas (ex. `--tz Africa/Tunis`) |
-| `-v`, `-vv` | journalisation détaillée |
+## Comment ça marche
 
-### Clé VirusTotal
+1. **Lire.** Trois analyseurs ramènent tout au même format `Event` (horodatage UTC) :
+   `pcap.py` (SYN, SYN-ACK, DNS via scapy), `authlog.py` (syslog classique et
+   RFC 3339) et `evtx.py` (événements 4624/4625, `.evtx` ou export XML `wevtutil`).
+2. **Détecter.** Chaque règle YAML ouvre une fenêtre glissante par groupe
+   (par IP source en général). Les compteurs sont incrémentaux, et un épisode
+   d'attaque donne **une** alerte, pas une par paquet.
+3. **Relier.** La corrélation fait remonter ce qu'une règle seule ne voit pas :
+   - une connexion réussie dans les 30 min après un brute force fait passer l'alerte en critique (+ T1078) ;
+   - les ports qui ont répondu SYN-ACK pendant un scan sont listés comme ouverts ;
+   - les alertes d'une même source sont regroupées en campagne, dans l'ordre de la Kill Chain.
+4. **Enrichir.** Les IOC publics sont vérifiés sur VirusTotal v3, avec un cache
+   SQLite de 7 jours. À partir de 3 moteurs « malveillant », la sévérité monte d'un cran.
+5. **Rapporter.** HTML autonome et imprimable, et JSON : correspondance ATT&CK,
+   étapes Kill Chain, preuves, et empreinte SHA-256 de chaque fichier analysé.
 
-La clé n'est **jamais** écrite dans le code, les règles ni la configuration :
+---
 
-```bash
-export VT_API_KEY="votre_clé"          # PowerShell : $env:VT_API_KEY = "votre_clé"
-```
+## Écrire une règle
 
-Sans clé, l'analyse fonctionne : les IOC sont simplement marqués « non configuré ».
-L'API publique gratuite est limitée à 4 requêtes par minute ; l'outil espace donc
-les appels de 15 s, refait jusqu'à 3 tentatives en cas d'erreur 429/5xx ou
-d'expiration du délai, et met chaque réponse en cache 7 jours (y compris les « inconnu »).
-Les IP privées et les domaines réservés (`.test`, `.lab`, `.local`…) ne sont jamais envoyés.
-
-Configuration optionnelle : copier `config/pyhunter.example.yaml` en `./pyhunter.yaml`.
-
-## Règles de détection (YAML, séparées du code)
-
-| ID | Détection | Condition | Fenêtre | Sévérité | ATT&CK | Kill Chain |
-|---|---|---|---|---|---|---|
-| SCAN-001 | Scan de ports TCP SYN | `ports_distincts >= 20` par (source, cible) | 10 s | moyenne | T1046 | reconnaissance |
-| BF-001 | Brute force SSH | `echecs_auth >= 10` | 60 s | haute | T1110.001, T1021.004 | exploitation |
-| BF-002 | Brute force RDP / Windows (4625) | `echecs_auth >= 10`, type 10 ou 3 | 60 s | haute | T1110.001, T1021.001 | exploitation |
-| BF-003 | Password spraying | `utilisateurs_distincts >= 8` | 10 min | haute | T1110.003 | exploitation |
-| DNS-001 | DNS à forte entropie (tunnel) | `entropie_dns >= 3.5 et longueur_sous_domaine >= 20`, au moins 10 fois | 5 min | haute | T1071.004 | commande et contrôle |
-
-Format (les clés de l'exemple de la fiche projet sont conservées) :
+Les règles vivent dans `rules/`, hors du code. Exemple réel :
 
 ```yaml
 - id: BF-001
   titre: Brute force SSH
-  source: auth.log                 # pcap | auth.log | evtx | "*" | liste
-  condition: echecs_auth >= 10     # clauses reliées par « et »
+  source: auth.log
+  condition: echecs_auth >= 10
   fenetre: 60s
-  severite: haute                  # faible | moyenne | haute | critique
+  severite: haute
   attack: [T1110.001, T1021.004]
   kill_chain: exploitation
-  groupe_par: [src_ip]             # une fenêtre par IP source
-  filtre: {service: ssh}           # optionnel
-  exclure: {base_domain: [...]}    # optionnel (liste blanche, suffixe pour les domaines)
-  ioc: [src_ip]                    # champs reportés comme IOC
-  faux_positifs: ...               # documentation de la règle, reprise dans le rapport
-  reponse: ...
+  groupe_par: [src_ip]
+  filtre: {service: ssh}
+  ioc: [src_ip]
 ```
 
-Métriques disponibles : `occurrences`, `echecs_auth`, `succes_auth`,
-`utilisateurs_distincts`, `ports_distincts`, `hotes_distincts` (agrégées sur la
-fenêtre) et `entropie_dns`, `longueur_sous_domaine`, `longueur_requete_dns`
-(calculées par événement). Les conditions sont lues par une grammaire stricte,
-sans `eval` : une métrique inconnue, une clé mal orthographiée ou des métriques
-incompatibles produisent une erreur explicite.
+Champs optionnels : `exclure` (liste blanche), `description`, `faux_positifs`
+et `reponse`, qui sont repris dans le rapport.
 
-**Fonctionnement du moteur.** Pour chaque règle, les événements retenus sont
-regroupés (par IP source par défaut). Chaque groupe garde une fenêtre glissante
-de durée `fenetre`, avec des compteurs incrémentaux (O(1) par événement). Quand
-la condition est vraie, un incident s'ouvre ; il absorbe les événements suivants
-tant qu'ils arrivent à moins d'une fenêtre d'intervalle, puis devient **une**
-alerte. On obtient une alerte par épisode d'attaque, pas une par paquet.
+Métriques utilisables dans `condition` (clauses reliées par `et`) :
 
-**Corrélation.**
-- Une connexion réussie depuis l'IP d'un brute force (jusqu'à 30 min après) fait
-  passer l'alerte en « critique », ajoute T1078 et la marque comme compromission probable.
-- Les ports ayant répondu SYN-ACK pendant un scan sont listés comme ouverts.
-- Une même IP source à l'origine de plusieurs règles forme une campagne,
-  ordonnée selon la Kill Chain.
-- Un IOC signalé malveillant par au moins 3 moteurs VirusTotal relève la sévérité d'un niveau.
+- sur la fenêtre : `occurrences`, `echecs_auth`, `succes_auth`,
+  `utilisateurs_distincts`, `ports_distincts`, `hotes_distincts` ;
+- par événement : `entropie_dns`, `longueur_sous_domaine`, `longueur_requete_dns`.
 
-## Tests
+Les conditions sont lues par une grammaire stricte, **sans `eval`**. Une faute
+de frappe produit une erreur claire au lieu d'une règle muette. Pour vérifier :
 
 ```bash
-pytest -q        # 75 tests
+pyhunter rules validate -r rules/
 ```
 
-Les tests couvrent les analyseurs (formats, fuseaux, changement d'année,
-`message repeated`, export `wevtutil`), la validation des règles, les seuils et
-fenêtres (juste au-dessous, juste au-dessus, tentatives trop lentes, groupes
-indépendants), la liste blanche DNS, la corrélation et le cache (hors ligne,
-expiration, reprises, API indisponible, limitation de débit). Ils vérifient
-aussi l'échappement HTML, car un nom d'utilisateur `<script>` injecté dans un
-journal ne doit pas s'exécuter dans le rapport. Enfin, un test de bout en bout
-s'exécute sur le scénario du laboratoire.
+### Règles livrées
 
-## Contraintes respectées
+| Règle | Cible | Seuil | ATT&CK |
+|---|---|---|---|
+| `SCAN-001` | scan SYN | ≥ 20 ports en 10 s | T1046 |
+| `BF-001` | brute force SSH | ≥ 10 échecs en 60 s | T1110.001 |
+| `BF-002` | brute force RDP/Windows | ≥ 10 × 4625 (type 3 ou 10) en 60 s | T1110.001, T1021.001 |
+| `BF-003` | password spraying | ≥ 8 comptes en 10 min | T1110.003 |
+| `DNS-001` | tunnel DNS | entropie ≥ 3,5 et sous-domaine ≥ 20 car., ×10 en 5 min | T1071.004 |
 
-- Données synthétiques ou captures de laboratoire uniquement : aucun trafic réel.
-- Règles YAML séparées du code.
-- Enrichissement d'IOC avec cache local et mode hors ligne.
-- Rapport HTML/JSON avec correspondance MITRE ATT&CK, et empreinte SHA-256 de chaque fichier analysé.
+---
 
-## Arborescence
+## Référence de la ligne de commande
 
+```text
+pyhunter analyze   --pcap F --authlog F --evtx F   (chacune répétable)
+                   -r/--rules DOSSIER   -o/--out DOSSIER
+                   --offline | --no-enrich
+                   --year AAAA --tz Zone/Ville      (syslog sans année ni fuseau)
+                   -v | -vv
+pyhunter rules     list | validate
+pyhunter cache     stats | clear
 ```
-pyhunter/        code (ingest/, detection/, enrich/, report/, pipeline.py, cli.py)
-rules/           règles de détection YAML
-config/          configuration d'exemple
-scripts/         générateur du jeu de données de laboratoire
-samples/         jeu de données généré + SCENARIO.md
-exemple_rapport/ rapport produit sur le scénario
-tests/           pytest
+
+Configuration facultative : copiez `config/pyhunter.example.yaml` vers `./pyhunter.yaml`.
+
+## VirusTotal, sans fuite de clé
+
+```bash
+export VT_API_KEY="..."        # PowerShell : $env:VT_API_KEY = "..."
 ```
+
+- La clé ne passe **jamais** par le code, les règles ou la configuration, seulement par l'environnement.
+- Sans clé, tout fonctionne : les IOC sont marqués « non configuré ».
+- L'outil respecte la limite gratuite (4 req/min, appels espacés de 15 s), avec 3 tentatives sur 429/5xx.
+- Les IP privées et les domaines réservés (`.test`, `.lab`, `.local`…) ne quittent jamais la machine.
+- `--offline` rejoue uniquement depuis le cache : pratique pour une démo sans réseau.
+
+---
+
+## Qualité
+
+```bash
+pip install -e ".[dev]"
+pytest -q
+```
+
+Les 75 tests visent surtout les cas limites : seuil juste au-dessous et juste au-dessus,
+tentatives trop lentes, changement d'année dans syslog, lignes `message repeated`,
+cache expiré, API indisponible. Un test vérifie aussi qu'un nom d'utilisateur
+`<script>` injecté dans un journal reste inoffensif dans le rapport HTML, et un
+dernier test rejoue le scénario complet de bout en bout.
+
+## Organisation du dépôt
+
+| Dossier | Contenu |
+|---|---|
+| `pyhunter/ingest/` | analyseurs PCAP, auth.log, EVTX |
+| `pyhunter/detection/` | règles, moteur à fenêtre glissante, corrélation |
+| `pyhunter/enrich/` | client VirusTotal et cache SQLite |
+| `pyhunter/report/` | rapports JSON et HTML (Jinja2) |
+| `rules/` | règles de détection YAML |
+| `samples/` | jeu de données de laboratoire et scénario |
+| `scripts/` | générateur de données synthétiques |
+| `exemple_rapport/` | rapport produit sur le scénario |
+| `tests/` | suite pytest |
+
+## ⚠️ Usage
+
+Projet pédagogique (module CyberOps). Toutes les données sont synthétiques ou
+issues d'un laboratoire isolé. N'analysez que des systèmes sur lesquels vous avez
+une autorisation explicite.
